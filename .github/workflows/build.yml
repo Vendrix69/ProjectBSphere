@@ -1,0 +1,108 @@
+name: Build ProjectBSphere
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+permissions:
+  contents: read
+jobs:
+  windows-build:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Extract ProjectBSphere source ZIP
+        id: source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $workspace = (Resolve-Path -LiteralPath $env:GITHUB_WORKSPACE).Path
+          $archive = Join-Path $workspace 'ProjectBSphere.zip'
+          if (!(Test-Path -LiteralPath $archive -PathType Leaf)) {
+            Get-ChildItem -LiteralPath $workspace -Force | Select-Object Name,Mode | Format-Table -AutoSize
+            throw 'ProjectBSphere.zip is missing. Commit the source ZIP to the repository root.'
+          }
+          $destination = Join-Path $workspace '_pbs_source'
+          New-Item -ItemType Directory -Path $destination -ErrorAction Stop | Out-Null
+          Expand-Archive -LiteralPath $archive -DestinationPath $destination -Force
+          $required = @('manifest.json','src/Plugin.cs','native/CMakeLists.txt','scripts/package.py','references/Beat Saber_Data/Managed/mscorlib.dll','references/Plugins/BSML.dll','references/Plugins/SiraUtil.dll')
+          $candidates = @(Get-ChildItem -LiteralPath $destination -Filter 'build.ps1' -File -Recurse | ForEach-Object {
+            $folder = $_.Directory.FullName
+            $missing = @($required | Where-Object { !(Test-Path -LiteralPath (Join-Path $folder $_) -PathType Leaf) })
+            if ($missing.Count -eq 0) { $folder } else { Write-Host "Incomplete source at $folder; missing: $($missing -join ', ')" }
+          })
+          if ($candidates.Count -ne 1) { throw "Expected one complete ProjectBSphere source directory inside the ZIP; found $($candidates.Count)." }
+          $root = [IO.Path]::GetRelativePath($workspace, $candidates[0]).Replace('\','/')
+          Write-Host "Using extracted ProjectBSphere source directory: $root"
+          "root=$root" >> $env:GITHUB_OUTPUT
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Compile Beat Saber plugin
+        shell: pwsh
+        working-directory: ${{ steps.source.outputs.root }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & (Join-Path (Get-Location).Path 'build.ps1') -SdkMajor 8
+          if ($LASTEXITCODE) { throw "Managed build failed: $LASTEXITCODE" }
+      - name: Prepare vcpkg
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP 'pbs-vcpkg'
+          git clone --depth 1 https://github.com/microsoft/vcpkg.git $root
+          if ($LASTEXITCODE) { throw 'vcpkg clone failed' }
+          & "$root/bootstrap-vcpkg.bat" -disableMetrics
+          if ($LASTEXITCODE) { throw 'vcpkg bootstrap failed' }
+          "PBS_VCPKG=$root" >> $env:GITHUB_ENV
+          git -C $root rev-parse HEAD
+      - name: Build native projectM and GLEW dependencies
+        shell: pwsh
+        working-directory: ${{ steps.source.outputs.root }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & "$env:PBS_VCPKG/vcpkg.exe" install projectm:x64-windows glew:x64-windows --classic
+          if ($LASTEXITCODE) { throw 'Native dependencies failed' }
+          cmake -S native -B native-build -G 'Visual Studio 17 2022' -A x64 "-DCMAKE_TOOLCHAIN_FILE=$env:PBS_VCPKG/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows
+          if ($LASTEXITCODE) { throw 'CMake configure failed' }
+          cmake --build native-build --config Release --parallel
+          if ($LASTEXITCODE) { throw 'Native compilation failed' }
+      - name: Fetch Clementine release presets and textures
+        shell: pwsh
+        working-directory: ${{ steps.source.outputs.root }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force .cache | Out-Null
+          $revision = '0180df21f5e0bd39b9060cc5de420ed2f1f9e509'
+          git init -q .cache/clementine-presets
+          if ($LASTEXITCODE) { throw 'Preset git init failed' }
+          git -C .cache/clementine-presets fetch --depth=1 https://github.com/projectM-visualizer/presets-cream-of-the-crop.git $revision
+          if ($LASTEXITCODE) { throw 'Clementine preset fetch failed' }
+          $actual = git -C .cache/clementine-presets rev-parse FETCH_HEAD
+          if ($LASTEXITCODE -or $actual -ne $revision) { throw 'Unexpected Clementine preset revision' }
+          $archive = Join-Path (Get-Location).Path '.cache/presets.zip'
+          git -C .cache/clementine-presets archive --format=zip --output=$archive $revision
+          if ($LASTEXITCODE) { throw 'Preset archive creation failed' }
+          Write-Host "Clementine release preset revision: $actual"
+          Get-FileHash $archive -Algorithm SHA256
+          git clone --depth 1 https://github.com/projectM-visualizer/presets-milkdrop-texture-pack.git .cache/texture-pack
+          if ($LASTEXITCODE) { throw 'Base texture download failed' }
+      - name: Verify packaging logic
+        shell: pwsh
+        working-directory: ${{ steps.source.outputs.root }}
+        run: python -m unittest discover -s tests -v
+      - name: Assemble single install ZIP
+        shell: pwsh
+        working-directory: ${{ steps.source.outputs.root }}
+        run: |
+          python scripts/package.py --pack .cache/presets.zip --textures .cache/texture-pack --native native-build/Release/ProjectBSphere.Native.dll --vcpkg "$env:PBS_VCPKG" --output dist/ProjectBSphere.zip
+          if ($LASTEXITCODE) { throw 'Packaging failed; no incomplete mod will be published' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ProjectBSphere
+          path: ${{ steps.source.outputs.root }}/dist/ProjectBSphere.zip
+          compression-level: 0
+          if-no-files-found: error
