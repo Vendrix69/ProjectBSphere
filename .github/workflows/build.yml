@@ -7,10 +7,15 @@ permissions:
   contents: read
 jobs:
   windows-build:
+    if: ${{ github.event.repository.private == true }}
+    env:
+      PYTHONUTF8: "1"
     runs-on: windows-2022
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Extract ProjectBSphere source ZIP
         id: source
         shell: pwsh
@@ -41,6 +46,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Run song planner behavioral tests
+        shell: pwsh
+        working-directory: ${{ steps.source.outputs.root }}
+        run: dotnet run --project tests/planner/PlannerChecks.csproj -c Release
       - name: Compile Beat Saber plugin
         shell: pwsh
         working-directory: ${{ steps.source.outputs.root }}
@@ -70,24 +79,46 @@ jobs:
           if ($LASTEXITCODE) { throw 'CMake configure failed' }
           cmake --build native-build --config Release --parallel
           if ($LASTEXITCODE) { throw 'Native compilation failed' }
-      - name: Fetch Clementine release presets and textures
+      - name: Resolve MilkDrop 52K archive
+        id: presets
+        shell: pwsh
+        env:
+          CUSTOM_URL: ${{ vars.PRESET_PACK_URL }}
+          CUSTOM_SHA: ${{ vars.PRESET_PACK_SHA256 }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $url = 'https://downloads.sourceforge.net/project/mdpresetpack/mdpresets.zip'
+          $sha = 'f63a893617b5132436bc95d84dfca56239cb2a2029f13264b9e476916e7afcec'
+          if ($env:CUSTOM_URL -or $env:CUSTOM_SHA) {
+            if (!$env:CUSTOM_URL -or $env:CUSTOM_SHA -notmatch '^[a-fA-F0-9]{64}$') { throw 'Set both PRESET_PACK_URL and PRESET_PACK_SHA256 (64 hex digits).' }
+            $url = $env:CUSTOM_URL; $sha = $env:CUSTOM_SHA.ToLowerInvariant()
+          }
+          if ($url -notmatch '^https://[^\r\n]+$') { throw 'Use an HTTPS preset archive URL.' }
+          "PBS_PRESET_URL=$url" >> $env:GITHUB_ENV
+          "PBS_PRESET_SHA=$sha" >> $env:GITHUB_ENV
+          "sha=$sha" >> $env:GITHUB_OUTPUT
+      - name: Cache MilkDrop archive
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.source.outputs.root }}/.cache/presets.zip
+          key: pbs-milkdrop-52k-${{ steps.presets.outputs.sha }}
+      - name: Fetch and verify 52K-family presets and textures
         shell: pwsh
         working-directory: ${{ steps.source.outputs.root }}
         run: |
           $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Force .cache | Out-Null
-          $revision = '0180df21f5e0bd39b9060cc5de420ed2f1f9e509'
-          git init -q .cache/clementine-presets
-          if ($LASTEXITCODE) { throw 'Preset git init failed' }
-          git -C .cache/clementine-presets fetch --depth=1 https://github.com/projectM-visualizer/presets-cream-of-the-crop.git $revision
-          if ($LASTEXITCODE) { throw 'Clementine preset fetch failed' }
-          $actual = git -C .cache/clementine-presets rev-parse FETCH_HEAD
-          if ($LASTEXITCODE -or $actual -ne $revision) { throw 'Unexpected Clementine preset revision' }
           $archive = Join-Path (Get-Location).Path '.cache/presets.zip'
-          git -C .cache/clementine-presets archive --format=zip --output=$archive $revision
-          if ($LASTEXITCODE) { throw 'Preset archive creation failed' }
-          Write-Host "Clementine release preset revision: $actual"
+          if ((Test-Path $archive) -and (Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $env:PBS_PRESET_SHA) { Remove-Item $archive -Force }
+          if (!(Test-Path $archive)) {
+            & curl.exe --fail --location --retry 4 --retry-delay 3 --connect-timeout 30 --max-time 1200 --output "$archive.part" $env:PBS_PRESET_URL
+            if ($LASTEXITCODE) { throw 'MilkDrop download failed. Set PRESET_PACK_URL and PRESET_PACK_SHA256 to a verified direct ZIP if needed.' }
+            if ((Get-FileHash "$archive.part" -Algorithm SHA256).Hash.ToLowerInvariant() -ne $env:PBS_PRESET_SHA) { Remove-Item "$archive.part" -Force; throw 'MilkDrop preset checksum mismatch.' }
+            Move-Item "$archive.part" $archive -Force
+          }
           Get-FileHash $archive -Algorithm SHA256
+          python -c "import sys,zipfile; z=zipfile.ZipFile(sys.argv[1]); n=sum(x.filename.lower().endswith('.milk') for x in z.infolist()); print('MilkDrop preset count:',n); sys.exit(0 if n>=45000 else 1)" $archive
+          if ($LASTEXITCODE) { throw 'Expected a 52K-family ZIP with at least 45,000 .milk entries.' }
           git clone --depth 1 https://github.com/projectM-visualizer/presets-milkdrop-texture-pack.git .cache/texture-pack
           if ($LASTEXITCODE) { throw 'Base texture download failed' }
       - name: Verify packaging logic
